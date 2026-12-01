@@ -31,6 +31,7 @@ export interface LedgerPosition {
   invoPositionRecordId: string | null;
   fills: Fill[];
   appliedUpdates?: string[]; // trader updateIds already copied by resize.ts
+  adoptedFromApp?: boolean;  // opened in the Invo app (mimicking the trader) and taken over by adopt.ts
 }
 
 export interface ClosedPosition extends LedgerPosition {
