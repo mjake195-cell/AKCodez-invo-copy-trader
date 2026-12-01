@@ -720,6 +720,17 @@ Some traders, e.g. **@johndrockefeller** (user `4e48b913-b66f-4395-b9b8-f5240e41
   2. Run `monitor.ts` as usual. It polls `/dex/trade` for every held trade, and `resize.ts` / `close.ts` copy the changes.
 - Notifications with a `postId` (`mimic_position_updated` always has one) lead to the trade. `user_position_added` notifications have `postId: null`, so catching a brand-new live open still needs another route.
 
+**Preferred workflow for live traders (tested live 2026-12-01 on @johndrockefeller, works):**
+A copy opened by `trade.ts` is recorded on Invo but does **not** show the trader's avatar, and the user gets no update notifications for it. Instead:
+1. The user mimics the trader's trade **in the Invo app** at the smallest size. Then the avatar shows, and the trader's updates notify the user's phone and are listed under the position.
+2. Take the position over: `npx tsx src/commands/adopt.ts BTC --source=<trader's shortId>`. It places no order, records the position exactly as it is on Hyperliquid in `positions.json`, and copies only updates made after adopting.
+3. Run `monitor.ts` as usual. It reports the trader's `increase` / `reduce` / `close`, and you apply them with `resize.ts` / `close.ts` (minimum-order rounding included).
+
+Verified in the app:
+- The adds and trims change the one mimicked position. No extra positions appear, and the size matches Hyperliquid.
+- The trader's updates still show a **"copy" button**, because the tool resizes on Hyperliquid directly, not through Invo's copy-update action. **Tell the user never to tap it**: that would apply the update twice. A tap shows up as a `size_mismatch` in `positions.ts`.
+- `trade.ts --add` (used by `resize.ts` for adds) records each add on Invo as a new position record. The app still shows one position.
+
 ### Hyperliquid Info API (`api.hyperliquid.xyz/info`)
 
 All `POST` with `Content-Type: application/json`.
