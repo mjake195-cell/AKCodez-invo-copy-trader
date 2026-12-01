@@ -711,12 +711,14 @@ Some traders, e.g. **@johndrockefeller** (user `4e48b913-b66f-4395-b9b8-f5240e41
 2. Open our copy so that Invo links it to the trader's trade.
 3. From then on, watch **our own copied trade**. When the trader adds, trims, changes TP/SL or closes, Invo sends `mimic_position_updated` / `mimic_position_closed` for it, which is the popup offering to follow the trader's update. Read what changed and copy it: add or reduce with `resize.ts` (with the minimum-order rounding), close with `close.ts`.
 
-**Still unsolved:**
-- No known endpoint turns a live `tradeId` into the 10-character `baseShortId` that `/dex/trade` needs. `/dex/trade` rejects UUIDs, and `GET /investment/status/<tradeId>` returns `exists:false`.
-- The `mimicMeta` needed to link a copy of a live trade is unknown.
-- What exactly changed in a `mimic_position_updated` (new size, TP or SL) is not in the notification itself.
-
-A share link of one of his live trades, or the details of an existing copy of one, may give the missing ID.
+**Solved (2026-12-01): getting a live trade's details and short ID.**
+- `POST /v1_0/posts/get_post_by_id` with `{"postId": "<notification postId>"}` returns `post.liveTrade`:
+  - `position`: `{id (=tradeId), shortId (10 chars), assetSymbol, side, leverage, marginMode, entryPx, markPx, size{coin,cash,pct}, openedAt, isOpen, closeReason}`. This is the trade **as it is now**.
+  - `event`: `{kind: "increase"|…, fillPx, fillSz, sizeDeltaPct, observedAt}`.
+- `POST /dex/trade` **accepts that `shortId`**: `{investments:[{baseShortId: shortId, mimicStartedAt}]}` returns the usual `increase` / `decrease` / `close` updates. So the normal pipeline works for live traders:
+  1. Open the copy with `trade.ts BTC <side> <size> <lev> '{"portfolioId":…,"creatorInvoUserId":…,"initialSourcePaperUpdateId":"<tradeId>","sourcePaperTradeBaseId":"<tradeId>"}' --source=<shortId>`.
+  2. Run `monitor.ts` as usual. It polls `/dex/trade` for every held trade, and `resize.ts` / `close.ts` copy the changes.
+- Notifications with a `postId` (`mimic_position_updated` always has one) lead to the trade. `user_position_added` notifications have `postId: null`, so catching a brand-new live open still needs another route.
 
 ### Hyperliquid Info API (`api.hyperliquid.xyz/info`)
 
