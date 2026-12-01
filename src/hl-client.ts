@@ -9,13 +9,86 @@ function toSdkCoin(coin: string): string {
 
 let sdk: Hyperliquid | null = null;
 
+// --- Retries -------------------------------------------------------------------
+// Hyperliquid rate-limits bursts of requests with HTTP 429 (seen 2026-12-01 when a
+// close came right after several resizes). A 429 is rejected before Hyperliquid
+// handles the request, so retrying it can never place an order twice.
+
+const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 8000]; // 5 retries, ~23 s in total
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+/** True for a rate-limit rejection, however the SDK or fetch reports it. */
+export function isRateLimited(e: any): boolean {
+  if (!e) return false;
+  if (e.code === 429 || e.status === 429 || e.response?.status === 429) return true;
+  return /\b429\b|rate.?limit|too many requests/i.test(String(e.message ?? e));
+}
+
+/**
+ * Run an exchange action (order, leverage change, SDK connect), retrying only when
+ * Hyperliquid rejected it for rate limiting. Any other error is thrown at once:
+ * after a timeout, for example, we can't know whether the order went through.
+ */
+async function withRateLimitRetry<T>(action: string, fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result: any = await fn();
+      // The SDK sometimes returns {status:'err', response:'...rate limit...'} instead of throwing.
+      if (result?.status === 'err' && isRateLimited(result.response) && attempt < RETRY_DELAYS_MS.length) {
+        console.error(`[hl] ${action}: rate limited, retry ${attempt + 1}/${RETRY_DELAYS_MS.length}`);
+        await sleep(RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      return result;
+    } catch (e: any) {
+      if (!isRateLimited(e) || attempt >= RETRY_DELAYS_MS.length) throw e;
+      console.error(`[hl] ${action}: rate limited, retry ${attempt + 1}/${RETRY_DELAYS_MS.length}`);
+      await sleep(RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+
+/**
+ * POST to Hyperliquid's read-only info API. Reads are always safe to repeat, so
+ * rate limits, server errors, network errors and empty or garbled answers are all retried.
+ */
+async function infoPost<T>(body: object, isValid: (data: any) => boolean, what: string): Promise<T> {
+  let lastError = '';
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt > 0) await sleep(RETRY_DELAYS_MS[attempt - 1]);
+    try {
+      const resp = await fetch('https://api.hyperliquid.xyz/info', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (resp.status === 429 || resp.status >= 500) {
+        lastError = `HTTP ${resp.status}`;
+        continue;
+      }
+      const data = await resp.json();
+      if (isValid(data)) return data as T;
+      lastError = `unexpected response (HTTP ${resp.status}): ${JSON.stringify(data)?.slice(0, 100)}`;
+    } catch (e: any) {
+      lastError = e?.message ?? String(e);
+    }
+  }
+  throw new Error(`Could not get ${what} from Hyperliquid: ${lastError}`);
+}
+
+const isObject = (d: any) => !!d && typeof d === 'object' && !Array.isArray(d);
+
+// --- SDK -----------------------------------------------------------------------
+
 export async function connect(agentKey: string, walletAddress: string): Promise<Hyperliquid> {
   sdk = new Hyperliquid({
     privateKey: agentKey,
     walletAddress,
     enableWs: false,
   });
-  await sdk.connect();
+  const s = sdk;
+  await withRateLimitRetry('connect', () => s.connect());
   return sdk;
 }
 
@@ -24,44 +97,31 @@ export function getSdk(): Hyperliquid {
   return sdk;
 }
 
+// --- Info (read-only) ------------------------------------------------------------
+
 export async function getMeta() {
-  const resp = await fetch('https://api.hyperliquid.xyz/info', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 'meta' }),
-  });
-  return (await resp.json()) as { universe: { name: string; szDecimals: number; maxLeverage: number }[] };
+  return infoPost<{ universe: { name: string; szDecimals: number; maxLeverage: number }[] }>(
+    { type: 'meta' },
+    d => isObject(d) && Array.isArray(d.universe),
+    'coin data',
+  );
 }
 
 export async function getAllMids(): Promise<Record<string, string>> {
-  // Hyperliquid occasionally answers with `null` (seen 2026-12-01), which made
-  // trade.ts fail with "Cannot read properties of null". Retry a few times.
-  let lastError = '';
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    try {
-      const resp = await fetch('https://api.hyperliquid.xyz/info', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'allMids' }),
-      });
-      const data = await resp.json();
-      if (data && typeof data === 'object' && !Array.isArray(data)) return data as Record<string, string>;
-      lastError = `unexpected response (HTTP ${resp.status}): ${JSON.stringify(data)?.slice(0, 100)}`;
-    } catch (e: any) {
-      lastError = e?.message ?? String(e);
-    }
-    await new Promise(r => setTimeout(r, 500 * attempt));
-  }
-  throw new Error(`Could not get prices from Hyperliquid: ${lastError}`);
+  // Hyperliquid occasionally answers with `null` (seen 2026-12-01); infoPost retries that too.
+  return infoPost<Record<string, string>>({ type: 'allMids' }, isObject, 'prices');
+}
+
+async function getClearinghouseState(wallet: string): Promise<any> {
+  return infoPost<any>(
+    { type: 'clearinghouseState', user: wallet },
+    d => isObject(d) && Array.isArray(d.assetPositions),
+    'account state',
+  );
 }
 
 export async function getPositions(wallet: string) {
-  const resp = await fetch('https://api.hyperliquid.xyz/info', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 'clearinghouseState', user: wallet }),
-  });
-  const data = await resp.json();
+  const data = await getClearinghouseState(wallet);
   return data.assetPositions
     .filter((p: any) => parseFloat(p.position.szi) !== 0)
     .map((p: any) => p.position);
@@ -69,12 +129,7 @@ export async function getPositions(wallet: string) {
 
 /** Free margin and positions for a wallet (Hyperliquid clearinghouseState). */
 export async function getAccountState(wallet: string) {
-  const resp = await fetch('https://api.hyperliquid.xyz/info', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 'clearinghouseState', user: wallet }),
-  });
-  const data = await resp.json();
+  const data = await getClearinghouseState(wallet);
   return {
     withdrawable: parseFloat(data.withdrawable ?? '0'),
     positions: (data.assetPositions ?? [])
@@ -94,7 +149,9 @@ function assertOk(result: any, action: string) {
 
 export async function setLeverage(coin: string, leverage: number) {
   const s = getSdk();
-  const result = await s.exchange.updateLeverage(toSdkCoin(coin), 'isolated', leverage);
+  const result = await withRateLimitRetry(`leverage ${leverage}x on ${coin}`, () =>
+    s.exchange.updateLeverage(toSdkCoin(coin), 'isolated', leverage),
+  );
   return assertOk(result, `leverage ${leverage}x on ${coin}`);
 }
 
@@ -136,16 +193,20 @@ export async function placeMarketOrder(
   const limitPx = parseFloat(rawPx.toPrecision(5)).toString();
 
   const s = getSdk();
-  return s.exchange.placeOrder({
-    coin: toSdkCoin(coin),
-    is_buy: isBuy,
-    sz: parseFloat(size),
-    limit_px: parseFloat(limitPx),
-    order_type: { limit: { tif: 'Ioc' } },
-    reduce_only: false,
-    grouping: 'na',
-    builder: INVO_BUILDER,
-  });
+  // The limit price stays the one computed above: if the retries take a while and
+  // the price runs away by more than the slippage, the IOC order simply doesn't fill.
+  return withRateLimitRetry(`${isBuy ? 'buy' : 'sell'} ${size} ${coin}`, () =>
+    s.exchange.placeOrder({
+      coin: toSdkCoin(coin),
+      is_buy: isBuy,
+      sz: parseFloat(size),
+      limit_px: parseFloat(limitPx),
+      order_type: { limit: { tif: 'Ioc' } },
+      reduce_only: false,
+      grouping: 'na',
+      builder: INVO_BUILDER,
+    }),
+  );
 }
 
 export async function closePosition(coin: string, wallet: string) {
