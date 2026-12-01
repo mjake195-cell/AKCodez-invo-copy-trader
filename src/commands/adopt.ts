@@ -5,7 +5,7 @@ import * as invo from '../invo-client.js';
 import { LEDGER_FILE, loadLedger, saveLedger } from '../ledger.js';
 
 /**
- * adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>]
+ * adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>]
  *
  * Take over a position you opened yourself, e.g. by mimicking a trader in the Invo
  * app (so the app shows the trader's avatar and sends you his update notifications).
@@ -14,7 +14,10 @@ import { LEDGER_FILE, loadLedger, saveLedger } from '../ledger.js';
  * resize.ts / close.ts copy the trader's adds, trims and close onto this position.
  *
  * Only the trader's updates made AFTER adopting are copied: the adoption time is
- * used as the trade's mimicStartedAt.
+ * used as the trade's mimicStartedAt. --since=<ISO time> moves that start back,
+ * e.g. to when the app copy filled, so updates the trader made between then and
+ * adopting are copied too (the monitor reports them on its first poll). Never set
+ * it before the copy was opened: the app copy already reflects earlier updates.
  *
  * Read-only towards the exchange and Invo: it places no order.
  */
@@ -37,7 +40,7 @@ async function main() {
   for (const a of argv) {
     if (!a.startsWith('--')) { positional.push(a); continue; }
     const [k, ...v] = a.slice(2).split('=');
-    if (!['source', 'portfolio', 'creator'].includes(k) || v.length === 0) fail(`Unknown or empty flag: ${a}`);
+    if (!['source', 'portfolio', 'creator', 'since'].includes(k) || v.length === 0) fail(`Unknown or empty flag: ${a}`);
     flags.set(k, v.join('='));
   }
   const coin = positional[0]?.toUpperCase();
@@ -45,7 +48,7 @@ async function main() {
   const portfolioId = flags.get('portfolio') ?? null;
   const creatorInvoUserId = flags.get('creator') ?? null;
   if (!coin || positional.length !== 1 || !source) {
-    console.error('Usage: adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>]');
+    console.error('Usage: adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>]');
     process.exit(1);
   }
   if (!/^[A-Za-z0-9_-]{10}$/.test(source)) fail(`--source must be the trader's 10-character trade short ID, got "${source}"`);
@@ -73,7 +76,16 @@ async function main() {
 
   // Check the trader's trade is one Invo knows, and take the portfolio/creator from it if not given.
   const adoptedAt = new Date().toISOString();
-  const res = await invo.getTradeUpdates([{ baseShortId: source, mimicStartedAt: adoptedAt }]);
+  let startedAt = adoptedAt;
+  const since = flags.get('since');
+  if (since) {
+    const t = Date.parse(since);
+    if (!/^\d{4}-\d{2}-\d{2}T/.test(since) || Number.isNaN(t)) fail(`--since must be an ISO time like 2026-12-01T14:37:34Z, got "${since}"`);
+    if (t > Date.now()) fail(`--since is in the future: ${since}`);
+    if (Date.now() - t > 24 * 3600 * 1000) fail(`--since is more than 24 hours ago: ${since}. Adopt with a recent start instead.`);
+    startedAt = new Date(t).toISOString();
+  }
+  const res = await invo.getTradeUpdates([{ baseShortId: source, mimicStartedAt: startedAt }]);
   const info = res?.data?.[0];
   if (!res?.success || !info) fail(`Invo does not know a trade with short ID ${source}.`, { invo: res });
   if (info.investmentBaseShortId && info.investmentBaseShortId !== source) {
@@ -88,7 +100,7 @@ async function main() {
     size,
     avgPx: entryPx,
     leverage,
-    openedAt: adoptedAt,
+    openedAt: startedAt, // monitor.ts uses this as mimicStartedAt
     updatedAt: adoptedAt,
     source: {
       traderBaseShortId: source,
@@ -113,7 +125,8 @@ async function main() {
     traderTrade: source,
     portfolioId: ledger.open[coin].source.portfolioId,
     creatorInvoUserId: ledger.open[coin].source.creatorInvoUserId,
-    copiesUpdatesAfter: adoptedAt,
+    copiesUpdatesAfter: startedAt,
+    pendingUpdates: (info.updates ?? []).filter((u: any) => u.updateType !== 'tp' && u.updateType !== 'sl').length,
   }));
 }
 
