@@ -5,7 +5,7 @@ import * as invo from '../invo-client.js';
 import { LEDGER_FILE, loadLedger, saveLedger } from '../ledger.js';
 
 /**
- * adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>]
+ * adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>] [--allow-closed]
  *
  * Take over a position you opened yourself, e.g. by mimicking a trader in the Invo
  * app (so the app shows the trader's avatar and sends you his update notifications).
@@ -39,6 +39,7 @@ async function main() {
   const positional: string[] = [];
   for (const a of argv) {
     if (!a.startsWith('--')) { positional.push(a); continue; }
+    if (a === '--allow-closed') { flags.set('allow-closed', 'yes'); continue; }
     const [k, ...v] = a.slice(2).split('=');
     if (!['source', 'portfolio', 'creator', 'since'].includes(k) || v.length === 0) fail(`Unknown or empty flag: ${a}`);
     flags.set(k, v.join('='));
@@ -48,7 +49,7 @@ async function main() {
   const portfolioId = flags.get('portfolio') ?? null;
   const creatorInvoUserId = flags.get('creator') ?? null;
   if (!coin || positional.length !== 1 || !source) {
-    console.error('Usage: adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>]');
+    console.error('Usage: adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>] [--allow-closed]');
     process.exit(1);
   }
   if (!/^[A-Za-z0-9_-]{10}$/.test(source)) fail(`--source must be the trader's 10-character trade short ID, got "${source}"`);
@@ -92,7 +93,13 @@ async function main() {
     fail(`Invo answered for a different trade (${info.investmentBaseShortId}) than ${source}.`);
   }
   const lastUpdate = (info.updates ?? []).at(-1);
-  if (lastUpdate?.updateType === 'close') fail(`The trader's trade ${source} is already closed.`);
+  const traderClosed = lastUpdate?.updateType === 'close';
+  if (traderClosed && !flags.has('allow-closed')) {
+    fail(`The trader's trade ${source} is already closed. Add --allow-closed to adopt it anyway; monitor.ts then reports the close so it can be closed with close.ts.`);
+  }
+  if (traderClosed && !since) {
+    fail('--allow-closed needs --since (when the copy was opened), or the trader\'s close would fall before the start and never be reported.');
+  }
 
   ledger.open[coin] = {
     coin,

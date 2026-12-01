@@ -341,6 +341,12 @@ npx tsx src/commands/monitor.ts '["portfolioId1","portfolioId2"]' '[{"baseShortI
 | `increase` (trade updates) | Trader added to a trade we copied | If Copy Increases is on and it's within Max Signal Age: `resize.ts <coin> <ratio>` |
 | `reduce` (trade updates) | Trader partly closed a trade we copied | If Copy Reduces is on: `resize.ts <coin> <ratio>` (any age) |
 | `close` (either) | Trader closed the trade (`reasonClosed`: `user_closed`, `take_profit_hit`, `stop_loss_hit`, `liquidated`, …) | If we copied it: `close.ts <coin>` (any age) |
+| `live_open` (notifications) | A **live** trader in the listed portfolios opened a trade. Live traders never post to the feed, and their trades can't be copied as linked copies from here | Tell the user, so they can mimic it in the Invo app if they want. Nothing to run |
+| `adopt` (notifications) | A position open on Hyperliquid that isn't in `positions.json` matches a live trader's trade (same coin and side, opened before the copy) | Check the trader's updates made since `positionOpenedAt` (see below), then run the `command` field: `adopt.ts <coin> --source=<shortId> --since=<positionOpenedAt> [--allow-closed]`. Restart the monitor; it then reports updates since that time |
+
+Also printed, not as signals: `{"type":"unmanaged_position", …}`, once per run for a Hyperliquid position the agent doesn't manage and can't match yet. A live trader's trade is only found once he makes his **first** add, trim or close, because his "opened" notification carries no short ID.
+
+**Catching up after `adopt`:** if the updates since `positionOpenedAt` are all recent (adds within Max Signal Age), adopt with `--since` and copy them. If an **add** among them is older than Max Signal Age, applying only the trims would shrink the copy while the trader has grown his. Then adopt **from now** instead (leave out `--since`), copy nothing old, and tell the user how the trader's size changed meanwhile. If the trader has already closed (`--allow-closed`), adopt and close.
 
 Target/stop-loss/notes edits are not signals. A `close` is reported once per trade, from whichever source sees it first.
 
@@ -723,7 +729,7 @@ Some traders, e.g. **@johndrockefeller** (user `4e48b913-b66f-4395-b9b8-f5240e41
 **Preferred workflow for live traders (tested live 2026-12-01 on @johndrockefeller, works):**
 A copy opened by `trade.ts` is recorded on Invo but does **not** show the trader's avatar, and the user gets no update notifications for it. Instead:
 1. The user mimics the trader's trade **in the Invo app** at the smallest size. Then the avatar shows, and the trader's updates notify the user's phone and are listed under the position.
-2. Take the position over: `npx tsx src/commands/adopt.ts BTC --source=<trader's shortId>`. It places no order, records the position exactly as it is on Hyperliquid in `positions.json`, and copies only updates made after adopting.
+2. Take the position over: `npx tsx src/commands/adopt.ts BTC --source=<trader's shortId>`. It places no order, records the position exactly as it is on Hyperliquid in `positions.json`, and copies only updates made after adopting. **`monitor.ts` finds this by itself:** run it with the trader's portfolio ID and it reports an `adopt` signal with the ready-made command, as soon as the trader's first update notification gives the trade's short ID (the matching code is in `src/live-adopt.ts`).
 3. Run `monitor.ts` as usual. It reports the trader's `increase` / `reduce` / `close`, and you apply them with `resize.ts` / `close.ts` (minimum-order rounding included).
 
 Verified in the app:

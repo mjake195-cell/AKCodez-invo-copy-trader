@@ -127,6 +127,30 @@ export async function getPositions(wallet: string) {
     .map((p: any) => p.position);
 }
 
+export interface UserFill {
+  coin: string;
+  time: number;           // ms since epoch
+  dir: string;            // "Open Long", "Close Short", ...
+  sz: string;
+  px: string;
+  startPosition: string;  // signed position size before this fill
+}
+
+/** The wallet's recent fills, newest first. */
+export async function getUserFills(wallet: string): Promise<UserFill[]> {
+  return infoPost<UserFill[]>({ type: 'userFills', user: wallet }, d => Array.isArray(d), 'fills');
+}
+
+/**
+ * When the position currently open in `coin` was opened: the time of the newest
+ * fill that started from a flat position. Null if the fills don't go back that far.
+ */
+export async function getPositionOpenedAt(wallet: string, coin: string): Promise<string | null> {
+  const fills = (await getUserFills(wallet)).filter(f => f.coin === coin).sort((a, b) => b.time - a.time);
+  const opening = fills.find(f => parseFloat(f.startPosition) === 0);
+  return opening ? new Date(opening.time).toISOString() : null;
+}
+
 /** Free margin and positions for a wallet (Hyperliquid clearinghouseState). */
 export async function getAccountState(wallet: string) {
   const data = await getClearinghouseState(wallet);

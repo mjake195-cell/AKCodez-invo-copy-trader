@@ -1,10 +1,12 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
-import { validateEnv, INVO_TOKEN, INVO_REFRESH_TOKEN } from '../env.js';
+import { validateEnv, INVO_TOKEN, INVO_REFRESH_TOKEN, WALLET_ADDRESS } from '../env.js';
 import * as invo from '../invo-client.js';
+import * as hl from '../hl-client.js';
 import { classify } from '../feed-classify.js';
 import { parseTradeUpdates } from '../trade-updates.js';
 import { loadLedger } from '../ledger.js';
+import { LiveTrade, matchLiveTrade, parseLiveTradePost } from '../live-adopt.js';
 
 /**
  * The copied trades this agent holds, from positions.json: which trader trade
@@ -40,6 +42,9 @@ const POLL_INTERVAL = 5_000;
 const MAX_CONSECUTIVE_FAILURES = 12;
 // How many seen ids to remember on disk (the feed only returns the newest 20).
 const MAX_REMEMBERED = 2000;
+// Live traders (who never post to the feed) are followed through notifications,
+// read every LIVE_EVERY polls (every 10 s).
+const LIVE_EVERY = 2;
 
 // Seen posts/updates are kept on disk so a restart only skips what was already
 // reported, instead of silently dropping everything posted while it was down.
@@ -49,6 +54,7 @@ interface State {
   seenPosts: string[];
   seenUpdates: string[];
   seenEvents: string[]; // "<baseShortId>:open" / "<baseShortId>:close" already reported
+  seenNotifications?: string[]; // live-trader notifications already looked at (absent in older state files)
 }
 
 function loadState(): State | null {
@@ -59,6 +65,7 @@ function loadState(): State | null {
       seenPosts: Array.isArray(s.seenPosts) ? s.seenPosts : [],
       seenUpdates: Array.isArray(s.seenUpdates) ? s.seenUpdates : [],
       seenEvents: Array.isArray(s.seenEvents) ? s.seenEvents : [],
+      seenNotifications: Array.isArray(s.seenNotifications) ? s.seenNotifications : undefined,
     };
   } catch {
     console.error(JSON.stringify({ type: 'error', source: 'state', message: `Unreadable ${STATE_FILE}; starting fresh` }));
@@ -66,11 +73,12 @@ function loadState(): State | null {
   }
 }
 
-function saveState(seenPosts: Set<string>, seenUpdates: Set<string>, seenEvents: Set<string>) {
+function saveState(seenPosts: Set<string>, seenUpdates: Set<string>, seenEvents: Set<string>, seenNotifications: Set<string>) {
   const state: State = {
     seenPosts: [...seenPosts].slice(-MAX_REMEMBERED),
     seenUpdates: [...seenUpdates].slice(-MAX_REMEMBERED),
     seenEvents: [...seenEvents].slice(-MAX_REMEMBERED),
+    seenNotifications: [...seenNotifications].slice(-MAX_REMEMBERED),
   };
   const tmp = `${STATE_FILE}.tmp`;
   writeFileSync(tmp, JSON.stringify(state));
@@ -124,10 +132,22 @@ async function main() {
   // Only on the very first run (no state file yet) are existing posts and updates
   // indexed silently; after that, anything unseen is reported, even after a restart.
   let indexing = saved === null;
+  const seenNotifications = new Set<string>(saved?.seenNotifications ?? []);
+  // Same for notifications, separately: older state files have none recorded.
+  let indexingLive = saved?.seenNotifications === undefined;
 
   let pollCount = 0;
   let feedFailures = 0;
   let tradeFailures = 0;
+  let liveFailures = 0;
+
+  // Live trades resolved from notification posts (tradeId → trade), and the
+  // adopt signals already given in this run (repeated after a restart if still needed).
+  const liveTrades = new Map<string, LiveTrade>();
+  const triedPosts = new Set<string>();
+  const adoptSignalled = new Set<string>();
+  const waitingReported = new Set<string>();
+  const openedAtCache = new Map<string, string | null>();
 
   const giveUp = (source: string, failures: number, message: string) => {
     console.log(JSON.stringify({
@@ -137,6 +157,98 @@ async function main() {
       message: `Stopping: ${failures} failed ${source} polls in a row. Last error: ${message}`,
     }));
     process.exit(2);
+  };
+
+  const pollLive = async (held: ReturnType<typeof heldTrades>): Promise<boolean> => {
+    let found = false;
+    const data = await invo.getNotifications(1, 30);
+    const notes: any[] = (data.items ?? []).filter((n: any) =>
+      n.positionType === 'live' && (!portfolioFilter || portfolioFilter.has(n.portfolioId)));
+
+    // (1) New live opens.
+    for (const n of notes) {
+      if (n.notificationType !== 'user_position_added' || seenNotifications.has(n.id)) continue;
+      seenNotifications.add(n.id);
+      if (indexingLive) continue;
+      console.log(JSON.stringify({
+        type: 'signal',
+        source: 'notifications',
+        poll: pollCount,
+        action: 'live_open',
+        postedAt: n.createdAt ?? null,
+        ageSeconds: ageSeconds(n.createdAt),
+        coin: n.ticker ?? null,
+        trader: { id: n.notifierId ?? null, username: n.notifier?.username ?? null },
+        portfolioId: n.portfolioId ?? null,
+        tradeId: n.tradeId ?? null,
+        note: 'Live trader opened a trade. It cannot be copied from here: ask the user to mimic it in the Invo app; monitor then reports "adopt" for the copy.',
+      }));
+      found = true;
+    }
+
+    // (2) Positions on Hyperliquid that this agent doesn't manage yet.
+    const ledgerCoins = new Set(Object.values(loadLedger().open).map(p => p.coin));
+    const account = await hl.getAccountState(WALLET_ADDRESS);
+    const unmanaged = account.positions.filter((p: any) => !ledgerCoins.has(p.coin));
+    if (unmanaged.length === 0) return found;
+
+    // Resolve the trades behind notifications that carry a post (update / close
+    // notifications do; "opened" ones don't), for the coins we need.
+    const coinsNeeded = new Set(unmanaged.map((p: any) => p.coin));
+    for (const n of notes) {
+      if (!n.postId || triedPosts.has(n.postId) || !coinsNeeded.has(String(n.ticker).toUpperCase())) continue;
+      if (n.tradeId && liveTrades.has(n.tradeId)) continue;
+      triedPosts.add(n.postId);
+      const trade = parseLiveTradePost(await invo.getPostById(n.postId), n);
+      if (trade) liveTrades.set(trade.tradeId, trade);
+    }
+
+    for (const pos of unmanaged) {
+      const szi = parseFloat(pos.szi);
+      const side: 'long' | 'short' = szi > 0 ? 'long' : 'short';
+      const key = `${pos.coin}:${pos.szi}:${pos.entryPx}`;
+      if (!openedAtCache.has(key)) openedAtCache.set(key, await hl.getPositionOpenedAt(WALLET_ADDRESS, pos.coin));
+      const openedAt = openedAtCache.get(key);
+      if (!openedAt) {
+        if (!waitingReported.has(key)) {
+          waitingReported.add(key);
+          console.log(JSON.stringify({ type: 'unmanaged_position', coin: pos.coin, side, size: Math.abs(szi), reason: 'Cannot find when this position was opened in the recent fills; adopt it by hand if it is a copy.' }));
+        }
+        continue;
+      }
+      const match = matchLiveTrade({ coin: pos.coin, side, openedAt }, [...liveTrades.values()]);
+      if (!match) {
+        if (!waitingReported.has(key)) {
+          waitingReported.add(key);
+          console.log(JSON.stringify({
+            type: 'unmanaged_position', coin: pos.coin, side, size: Math.abs(szi), openedAt,
+            reason: 'Not managed by this agent and no matching live trade yet. If it is a copy of a live trader, the trade is found from his first update notification.',
+          }));
+        }
+        continue;
+      }
+      const signalKey = `${pos.coin}:${match.shortId}:${openedAt}`;
+      if (adoptSignalled.has(signalKey)) continue;
+      adoptSignalled.add(signalKey);
+      console.log(JSON.stringify({
+        type: 'signal',
+        source: 'notifications',
+        poll: pollCount,
+        action: 'adopt',
+        coin: pos.coin,
+        side,
+        size: Math.abs(szi),
+        entryPx: parseFloat(pos.entryPx),
+        positionOpenedAt: openedAt,
+        traderBaseShortId: match.shortId,
+        trader: { id: match.traderId, username: match.traderUsername },
+        portfolioId: match.portfolioId,
+        traderTrade: { side: match.side, leverage: match.leverage, openedAt: match.openedAt, isOpen: match.isOpen, closedAt: match.closedAt },
+        command: `adopt.ts ${pos.coin} --source=${match.shortId} --since=${openedAt}${match.isOpen ? '' : ' --allow-closed'}`,
+      }));
+      found = true;
+    }
+    return found;
   };
 
   const poll = async (): Promise<boolean> => {
@@ -323,8 +435,24 @@ async function main() {
     // Indexing ends once the feed has been read successfully
     if (indexing && feedOk) indexing = false;
 
+    // Live traders: their trades never reach the feed. Read notifications to
+    // (1) report a live trader opening a trade, so the user can mimic it in the app, and
+    // (2) find the trade behind a position the user mimicked in the app, so the agent
+    //     can adopt it (adopt.ts) and from then on copy the trader's adds, trims and close.
+    if ((pollCount - 1) % LIVE_EVERY === 0) { // the first poll, then every LIVE_EVERY polls
+      try {
+        if (await pollLive(held)) signalFound = true;
+        liveFailures = 0;
+        if (indexingLive) indexingLive = false;
+      } catch (e: any) {
+        liveFailures++;
+        console.error(JSON.stringify({ type: 'error', source: 'live', consecutiveFailures: liveFailures, message: e.message }));
+        if (liveFailures >= MAX_CONSECUTIVE_FAILURES) giveUp('live', liveFailures, e.message);
+      }
+    }
+
     try {
-      saveState(seenPosts, seenUpdates, seenEvents);
+      saveState(seenPosts, seenUpdates, seenEvents, seenNotifications);
     } catch (e: any) {
       console.error(JSON.stringify({ type: 'error', source: 'state', message: `Could not save ${STATE_FILE}: ${e.message}` }));
     }

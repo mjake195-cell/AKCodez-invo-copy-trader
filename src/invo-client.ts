@@ -183,6 +183,25 @@ export async function recordClose(payload: RecordClosePayload) {
   return post('/dex/position/close', payload);
 }
 
+// --- Notifications and live trades (found 2026-11-28 / 2026-12-01) ---
+
+/**
+ * The account's notifications, newest first. `page`/`size` must be top-level:
+ * nested under `params` the server returns a single item.
+ */
+export async function getNotifications(page = 1, size = 30) {
+  return post('/v1_0/notifications/get_notifications', { page, size });
+}
+
+/**
+ * A post by id. For a live trader's update notification, `post.liveTrade` holds
+ * `position` (the trade as it is now: id, shortId, assetSymbol, side, leverage,
+ * entryPx, size, openedAt, closedAt, isOpen) and `event` (what this update did).
+ */
+export async function getPostById(postId: string) {
+  return post('/v1_0/posts/get_post_by_id', { postId });
+}
+
 export async function getInvestmentStatus(investmentBaseId: string) {
   return get(`/investment/status/${investmentBaseId}`);
 }
