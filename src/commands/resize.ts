@@ -3,10 +3,10 @@ import { spawnSync } from 'child_process';
 import { dirname, join } from 'path';
 import * as hl from '../hl-client.js';
 import { LEDGER_FILE, loadLedger, saveLedger } from '../ledger.js';
-import { planResize } from '../resize-plan.js';
+import { planResize, DEFAULT_MAX_INCREASE_RATIO } from '../resize-plan.js';
 
 /**
- * resize <coin> <ratio> [--dry-run]
+ * resize <coin> <ratio> [--update=<updateId>] [--max-increase-ratio=<n>] [--dry-run]
  *
  * Copy a trader's increase or reduce: scale the position this agent opened in
  * <coin> by <ratio> (the signal's ratio = trader's position after / before).
@@ -27,11 +27,16 @@ async function main() {
   // so a retry or a repeated signal can never double an increase or a reduce.
   const updateArg = argv.find(a => a.startsWith('--update='));
   const updateId = updateArg ? updateArg.slice('--update='.length) || null : null;
-  const unknownFlag = argv.find(a => a.startsWith('--') && a !== '--dry-run' && !a.startsWith('--update='));
+  // --max-increase-ratio=<n>: skip an add when the trader multiplies his position
+  // by more than n in one go (default DEFAULT_MAX_INCREASE_RATIO, or MAX_INCREASE_RATIO in .env).
+  const maxArg = argv.find(a => a.startsWith('--max-increase-ratio='));
+  const maxIncreaseRatio = Number(maxArg ? maxArg.split('=')[1] : (process.env.MAX_INCREASE_RATIO ?? DEFAULT_MAX_INCREASE_RATIO));
+  if (!(maxIncreaseRatio > 1)) fail(`--max-increase-ratio must be a number above 1, got ${maxArg ?? process.env.MAX_INCREASE_RATIO}`);
+  const unknownFlag = argv.find(a => a.startsWith('--') && a !== '--dry-run' && !a.startsWith('--update=') && !a.startsWith('--max-increase-ratio='));
   if (unknownFlag) fail(`Unknown option ${unknownFlag}`);
   const [coin, ratioStr] = argv.filter(a => !a.startsWith('--'));
   if (!coin || !ratioStr) {
-    fail('Usage: resize <coin> <ratio> [--update=<updateId>] [--dry-run]   (ratio = trader position after / before)');
+    fail('Usage: resize <coin> <ratio> [--update=<updateId>] [--max-increase-ratio=<n>] [--dry-run]   (ratio = trader position after / before)');
   }
   const ratio = Number(ratioStr);
 
@@ -52,7 +57,7 @@ async function main() {
   const price = parseFloat((await hl.getAllMids())[coin]);
   if (!price) fail(`No mid price for ${coin}`);
 
-  const plan = planResize({ ourSize: mine.size, ratio, szDecimals: asset.szDecimals, price, minNotionalUsd: MIN_NOTIONAL_USD });
+  const plan = planResize({ ourSize: mine.size, ratio, szDecimals: asset.szDecimals, price, minNotionalUsd: MIN_NOTIONAL_USD, maxIncreaseRatio });
   console.log(JSON.stringify({
     type: 'resize_plan',
     coin,

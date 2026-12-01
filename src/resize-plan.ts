@@ -25,20 +25,36 @@ export type ResizePlan =
  *  price moves between planning and sending can't take it under. */
 export const MIN_ORDER_BUFFER = 1.05;
 
+/**
+ * Adds that would multiply the position by more than this are skipped (user's
+ * rule, 2026-12-01). A live trader's "add" right after opening can really be his
+ * opening size arriving after a small first fill (seen: 1.82 → 61.96 BTC, x34),
+ * which would multiply a copy sized off that first fill many times over.
+ */
+export const DEFAULT_MAX_INCREASE_RATIO = 3;
+
 export function planResize(args: {
   ourSize: number;       // what we hold now (positions.json)
   ratio: number;         // trader's after / before
   szDecimals: number;
   price: number;
   minNotionalUsd: number;
+  maxIncreaseRatio?: number; // skip adds with a larger trader ratio (default DEFAULT_MAX_INCREASE_RATIO)
 }): ResizePlan {
   const { ourSize, ratio, szDecimals, price, minNotionalUsd } = args;
+  const maxIncreaseRatio = args.maxIncreaseRatio ?? DEFAULT_MAX_INCREASE_RATIO;
   if (!Number.isFinite(ratio) || ratio <= 0) {
     return { action: 'none', reason: `Invalid ratio ${ratio}: use close.ts for a full close` };
   }
   if (!(ourSize > 0)) return { action: 'none', reason: 'No position to resize' };
   if (!(price > 0)) return { action: 'none', reason: 'No price' };
   if (Math.abs(ratio - 1) < 1e-9) return { action: 'none', reason: 'Ratio is 1: nothing to change' };
+  if (ratio > maxIncreaseRatio) {
+    return {
+      action: 'none',
+      reason: `The trader multiplied his position by ${ratio.toFixed(2)}x, more than the ${maxIncreaseRatio}x limit for one add. Skipped; later adds and trims are still copied`,
+    };
+  }
 
   const f = 10 ** szDecimals;
   const floorStep = (x: number) => Math.floor(x * f + 1e-9) / f;

@@ -5,7 +5,7 @@ import * as invo from '../invo-client.js';
 import { LEDGER_FILE, loadLedger, saveLedger } from '../ledger.js';
 
 /**
- * adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>] [--allow-closed]
+ * adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>] [--allow-closed] [--resync]
  *
  * Take over a position you opened yourself, e.g. by mimicking a trader in the Invo
  * app (so the app shows the trader's avatar and sends you his update notifications).
@@ -40,6 +40,7 @@ async function main() {
   for (const a of argv) {
     if (!a.startsWith('--')) { positional.push(a); continue; }
     if (a === '--allow-closed') { flags.set('allow-closed', 'yes'); continue; }
+    if (a === '--resync') { flags.set('resync', 'yes'); continue; }
     const [k, ...v] = a.slice(2).split('=');
     if (!['source', 'portfolio', 'creator', 'since'].includes(k) || v.length === 0) fail(`Unknown or empty flag: ${a}`);
     flags.set(k, v.join('='));
@@ -49,7 +50,7 @@ async function main() {
   const portfolioId = flags.get('portfolio') ?? null;
   const creatorInvoUserId = flags.get('creator') ?? null;
   if (!coin || positional.length !== 1 || !source) {
-    console.error('Usage: adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>] [--allow-closed]');
+    console.error('Usage: adopt <coin> --source=<traderShortId> [--portfolio=<uuid>] [--creator=<uuid>] [--since=<ISO time>] [--allow-closed] [--resync]');
     process.exit(1);
   }
   if (!/^[A-Za-z0-9_-]{10}$/.test(source)) fail(`--source must be the trader's 10-character trade short ID, got "${source}"`);
@@ -62,8 +63,9 @@ async function main() {
 
   // A damaged ledger is fatal, as in trade.ts: never overwrite it blindly.
   const ledger = loadLedger();
-  if (ledger.open[coin]) {
-    fail(`positions.json already has an open ${coin} position (linked to ${ledger.open[coin].source.traderBaseShortId}). Close or archive it first.`);
+  const resync = flags.has('resync');
+  if (ledger.open[coin] && !resync) {
+    fail(`positions.json already has an open ${coin} position (linked to ${ledger.open[coin].source.traderBaseShortId}). Close or archive it first, or use --resync if its size changed outside the agent.`);
   }
 
   const account = await hl.getAccountState(wallet);
@@ -74,6 +76,28 @@ async function main() {
   const size = Math.abs(szi);
   const entryPx = parseFloat(pos.entryPx);
   const leverage = Number(pos.leverage?.value ?? 0);
+
+  // --resync: the position was changed outside the agent (e.g. "copy" tapped in the
+  // app). Take the exchange's size, entry and leverage; keep the trade link, start
+  // time and the updates already handled, so nothing is copied twice.
+  if (resync) {
+    const mine = ledger.open[coin];
+    if (!mine) fail(`--resync: positions.json has no open ${coin} position. Adopt it without --resync.`);
+    if (mine.source.traderBaseShortId !== source) {
+      fail(`--resync: positions.json links ${coin} to ${mine.source.traderBaseShortId}, not ${source}.`);
+    }
+    if (mine.side !== side) fail(`--resync: positions.json has a ${mine.side}, the exchange a ${side}. Not resyncing a flipped position.`);
+    const before = mine.size;
+    const now = new Date().toISOString();
+    mine.size = size;
+    mine.avgPx = entryPx;
+    mine.leverage = leverage;
+    mine.updatedAt = now;
+    mine.fills.push({ at: now, size: size - before, px: entryPx, clientTxId: 'resync' });
+    saveLedger(ledger);
+    console.log(JSON.stringify({ status: 'resynced', coin, side, sizeBefore: before, size, entryPx, leverage, traderTrade: source, copiesUpdatesAfter: mine.openedAt, appliedUpdates: (mine.appliedUpdates ?? []).length }));
+    return;
+  }
 
   // Check the trader's trade is one Invo knows, and take the portfolio/creator from it if not given.
   const adoptedAt = new Date().toISOString();

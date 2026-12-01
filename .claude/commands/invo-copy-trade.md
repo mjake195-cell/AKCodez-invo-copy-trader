@@ -346,6 +346,10 @@ npx tsx src/commands/monitor.ts '["portfolioId1","portfolioId2"]' '[{"baseShortI
 
 Also printed, not as signals: `{"type":"unmanaged_position", …}`, once per run for a Hyperliquid position the agent doesn't manage and can't match yet. A live trader's trade is only found once he makes his **first** add, trim or close, because his "opened" notification carries no short ID.
 
+**Very large adds (user's rule, 2026-12-01):** `resize.ts` skips an add when the trader multiplies his position by **more than 3×** in one update. Change the limit with `--max-increase-ratio=<n>` or `MAX_INCREASE_RATIO` in `.env`. Trims are never limited. This exists because a live trader's first "add" can be his real opening size arriving after a small first fill. Seen: 1.82 → 61.96 BTC, ×34, which would have added $1,220 to a $37 copy.
+
+**If the user taps "copy" in the app anyway:** the position size changes outside the agent, `positions.ts` shows `size_mismatch`, and `resize.ts` / `close.ts` refuse to act. Check the fills, ask the user, then run `adopt.ts <coin> --source=<shortId> --resync`. It takes the exchange's size and entry, and keeps the trade link and the updates already handled.
+
 **Catching up after `adopt`:** if the updates since `positionOpenedAt` are all recent (adds within Max Signal Age), adopt with `--since` and copy them. If an **add** among them is older than Max Signal Age, applying only the trims would shrink the copy while the trader has grown his. Then adopt **from now** instead (leave out `--since`), copy nothing old, and tell the user how the trader's size changed meanwhile. If the trader has already closed (`--allow-closed`), adopt and close.
 
 Target/stop-loss/notes edits are not signals. A `close` is reported once per trade, from whichever source sees it first.
