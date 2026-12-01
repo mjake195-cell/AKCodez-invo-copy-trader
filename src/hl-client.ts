@@ -34,12 +34,25 @@ export async function getMeta() {
 }
 
 export async function getAllMids(): Promise<Record<string, string>> {
-  const resp = await fetch('https://api.hyperliquid.xyz/info', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 'allMids' }),
-  });
-  return await resp.json();
+  // Hyperliquid occasionally answers with `null` (seen 2026-12-01), which made
+  // trade.ts fail with "Cannot read properties of null". Retry a few times.
+  let lastError = '';
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      const resp = await fetch('https://api.hyperliquid.xyz/info', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'allMids' }),
+      });
+      const data = await resp.json();
+      if (data && typeof data === 'object' && !Array.isArray(data)) return data as Record<string, string>;
+      lastError = `unexpected response (HTTP ${resp.status}): ${JSON.stringify(data)?.slice(0, 100)}`;
+    } catch (e: any) {
+      lastError = e?.message ?? String(e);
+    }
+    await new Promise(r => setTimeout(r, 500 * attempt));
+  }
+  throw new Error(`Could not get prices from Hyperliquid: ${lastError}`);
 }
 
 export async function getPositions(wallet: string) {
