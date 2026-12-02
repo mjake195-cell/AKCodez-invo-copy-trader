@@ -496,7 +496,7 @@ npx tsx src/commands/trade.ts <coin> <long|short> <size> [leverage] ['<mimicMeta
    - Uses `grouping: 'na'` (normalTpsl breaks agent signing)
    - Uses `reduce_only: false` (true breaks phantom agent signature recovery)
 6. Reads Hyperliquid's actual answer. If nothing filled, prints `not_filled`/`rejected` and exits with code 1 **without** recording on Invo
-7. Records on Invo via `POST /dex/position/create` (`mimicMeta`, `submission`, `summary`)
+7. Records on Invo via `POST /dex/position/create` (`mimicMeta`, `submission`, `summary`). **Not with `--add`**: Invo files every create as a new position, so an add recorded this way showed up as an extra, never-closing trade on the user's profile (2026-12-02). Adds are made on the exchange only.
 8. Outputs JSON with fill details
 
 **Any non-zero exit means no position was opened** (validation error on stderr, or a `not_filled`/`rejected` JSON line). Don't report it as executed, and don't retry blindly: a `not_filled` usually means the price moved more than 2%.

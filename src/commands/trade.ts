@@ -227,9 +227,15 @@ async function main() {
     };
   }
 
-  // Record on Invo (non-fatal if it fails — position is open on HL regardless)
+  // Record on Invo (non-fatal if it fails — position is open on HL regardless).
+  // Not for --add: /dex/position/create files every call as a NEW position, and
+  // without the open's mimicMeta it lands on the user's own profile as an extra
+  // trade that never closes (seen 2026-12-02: four copied adds on an app-mimicked
+  // BTC short left a stale open trade on the profile). Adds stay on the exchange only.
   let invoResult: any = null;
-  try {
+  if (addMode) {
+    invoResult = { skipped: 'add to an existing position: not recorded on Invo as a new position' };
+  } else try {
     invoResult = await invo.recordOpen({
       clientTxId,
       coin,
