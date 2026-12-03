@@ -338,8 +338,8 @@ npx tsx src/commands/monitor.ts '["portfolioId1","portfolioId2"]' '[{"baseShortI
 | `action` | Meaning | What to do |
 |---|---|---|
 | `open` (feed) | Trader opened a new trade | Evaluate; copy with `trade.ts … --source=<mimicMeta.baseShortId>` |
-| `increase` (trade updates) | Trader added to a trade we copied | If Copy Increases is on and it's within Max Signal Age: `resize.ts <coin> <ratio>` |
-| `reduce` (trade updates) | Trader partly closed a trade we copied | If Copy Reduces is on: `resize.ts <coin> <ratio>` (any age) |
+| `increase` (trade updates) | Trader added to a trade we copied | If Copy Increases is on: `resize.ts <coin> <ratio> --update=<updateId> --posted-at=<postedAt>` (it skips adds older than 120 s) |
+| `reduce` (trade updates) | Trader partly closed a trade we copied | If Copy Reduces is on: `resize.ts <coin> <ratio> --update=<updateId> --posted-at=<postedAt>` (any age) |
 | `close` (either) | Trader closed the trade (`reasonClosed`: `user_closed`, `take_profit_hit`, `stop_loss_hit`, `liquidated`, …) | If we copied it: `close.ts <coin>` (any age) |
 | `live_open` (notifications) | A **live** trader in the listed portfolios opened a trade. Live traders never post to the feed, and their trades can't be copied as linked copies from here | Tell the user, so they can mimic it in the Invo app if they want. Nothing to run |
 | `adopt` (notifications) | A position open on Hyperliquid that isn't in `positions.json` matches a live trader's trade (same coin and side, opened before the copy) | Check the trader's updates made since `positionOpenedAt` (see below), then run the `command` field: `adopt.ts <coin> --source=<shortId> --since=<positionOpenedAt> [--allow-closed]`. Restart the monitor; it then reports updates since that time |
@@ -361,10 +361,12 @@ Target/stop-loss/notes edits are not signals. A `close` is reported once per tra
 **Reduces never leave a position too small to close.** A close is also an order and must meet the minimum, so a reduce is only made if at least ~$10.50 stays open. Otherwise the plan says `"action": "none"`, nothing is traded, and the full position is kept until the trader closes: tell the user.
 
 ```bash
-npx tsx src/commands/resize.ts BTC 0.4412 --update=c8609d64-6223-416c-957e-9ee31ca765c0
+npx tsx src/commands/resize.ts BTC 0.4412 --update=c8609d64-6223-416c-957e-9ee31ca765c0 --posted-at=2026-12-01T14:37:34Z
 ```
 
-**Always pass `--update=<signal.updateId>`.** `resize.ts` records each applied update in `positions.json` and refuses to apply the same one twice, so a retry or a repeated signal can never double an add or a reduce. An update that couldn't be copied (`"action": "none"`) also counts as handled. The position must be one this agent opened (in `positions.json`).
+**Always pass `--update=<signal.updateId>`.** `resize.ts` records each applied update in `positions.json` and refuses to apply the same one twice, so a retry or a repeated signal can never double an add or a reduce. An update that couldn't be copied (`"action": "none"`) also counts as handled, and so does a **refused add** (e.g. not enough margin), so it is never bought late once margin frees up. A refused reduce is not marked, so it can be retried. The position must be in `positions.json` (opened by this agent or taken over with `adopt.ts`).
+
+**Always pass `--posted-at=<signal.postedAt>` too.** An add older than 120 s (`--max-add-age=<s>` or `MAX_ADD_AGE_SECONDS` in `.env`) is skipped with `"action": "none"`, because the price has moved on; a reduce is copied at any age. The plan shows `ageSeconds`.
 
 **Sizing note for scaling traders.** A trader who adds while losing and trims while winning makes many small adjustments. With a small position, each add is raised to the minimum order, so our position grows **faster** than the trader's while the trade is losing, and our margin use grows with it (the margin check in `trade.ts` still refuses an add we can't afford). Reduces need at least ~$21 of position (one minimum order to sell plus one left to close later), so a position opened at the minimum can't be trimmed until it has been added to. Mention both to the user when sizing a copy of such a trader.
 
@@ -606,6 +608,39 @@ On exit code 1, the position is still (partly) open. Run `close.ts` once more fo
 
 ---
 
+## STANDING RULES (the user's, confirmed 2026-12-01 to 2026-12-03)
+
+These rules came from the user in conversation. They hold across sessions and context compaction; follow them without asking again. The ones marked **(code)** are enforced by the tools; the rest are yours to follow.
+
+**Who and what**
+- Trader: **@johndrockefeller** (live trader, BTC only, adds while losing and trims while winning, sometimes the other way round). User `4e48b913-b66f-4395-b9b8-f5240e41ab80`, portfolio `dae63459-fbe6-4875-8e07-e60dcf9776c4`. Earlier test trader: @ka5h, portfolios `5a0fd0c7-3031-485a-b379-41c16abb395c` (Main Port) and `b758f820-1dd4-41ed-a00a-7935169dcee3` (XTEN only).
+- Coins: BTC, ETH, SOL, HYPE, XRP, XTEN. Maximum leverage for **new** trades: BTC/ETH/SOL/XRP **5×**, HYPE **4×**, XTEN **2×**. A taken-over trade keeps the leverage the user opened it with (10× BTC was approved); adds use the position's own leverage **(code)**.
+- Margin for a new copy opened by the tool: $5. Fully automatic: no asking before each add, trim or close.
+
+**How a trade starts**
+- The user mimics the trader in the Invo app (so the app shows his avatar), then says "take over". Run `monitor.ts --wait-for-signal '["dae63459-fbe6-4875-8e07-e60dcf9776c4"]'`; it reports `adopt` with the command once it can match the copy to his trade.
+- If the user has **not** touched the copy since opening it, run the `adopt` command as given (`--since=<open time>`), so his updates since then are copied.
+- If the user **has been copying by hand** (fills after the open), adopt **without `--since`**, so only updates from now on are copied and nothing is applied twice.
+- First check `positions.ts`: if `positions.json` still holds a position the user closed or replaced by hand, `close.ts <coin>` (with nothing open on the exchange) moves it to the closed records as `already_closed`. Never close a position on the exchange to tidy the records.
+
+**Copying**
+- Add: copy if ≤ 3× in one update **(code)** and no more than 120 s old **(code, with `--posted-at`)**. Several adds that arrive together are each checked on their own (the user has not asked to count them as one).
+- Trim: copy at any age **(code)**. Raised to the $10 minimum when smaller **(code)**; skipped if it would leave under $10.50 **(code)**.
+- His close: `close.ts <coin>`. When a trim and his close arrive together, just close.
+- Refused add (not enough margin): leave it; it is marked as handled **(code)**.
+- Several signals at once: apply them in order, one `resize.ts` per update.
+
+**Monitor**
+- **Auto-restart**: restart `monitor.ts` straight after every signal and when it hits the 2-hour background limit, with a one-line note at the limit. Stop only when the user says stop.
+- After each action: `positions.ts` (expect `ok`), restart the monitor, then report.
+- If `positions.ts` shows a mismatch, or a fill not made by the tool appears: stop and ask before acting. The user sometimes trades by hand or uses a take-profit.
+
+**Reporting** (each change)
+- His size before/after and ours, as a small table; the order (size, price, whether raised to the minimum); realised P&L of a trim; size, average entry, unrealised P&L and available balance after; that `positions.ts` is clean.
+- Remind the user **not to tap "copy"** on the update in the app.
+- Warn when free margin gets low, and offer a size cap, closing, or carrying on. Don't act on it without the user's answer.
+- For P&L totals, sum `closedPnl` and `fee` from Hyperliquid's user fills; don't estimate.
+
 ## AGENTIC BEHAVIOR GUIDELINES
 
 You are not a passive executor — you are an **autonomous trading agent**. Make decisions, narrate reasoning, and act.
@@ -739,7 +774,8 @@ A copy opened by `trade.ts` is recorded on Invo but does **not** show the trader
 Verified in the app:
 - The adds and trims change the one mimicked position. No extra positions appear, and the size matches Hyperliquid.
 - The trader's updates still show a **"copy" button**, because the tool resizes on Hyperliquid directly, not through Invo's copy-update action. **Tell the user never to tap it**: that would apply the update twice. A tap shows up as a `size_mismatch` in `positions.ts`.
-- `trade.ts --add` (used by `resize.ts` for adds) records each add on Invo as a new position record. The app still shows one position.
+- `trade.ts --add` (used by `resize.ts` for adds) does **not** record adds on Invo: `/dex/position/create` files every call as a new position, and adds recorded that way left a stale open trade on the user's profile (2026-12-02).
+- `close.ts` closes on Hyperliquid only, so Invo may keep showing a taken-over trade as open on the user's profile. It cleared once the user opened a new trade on the same coin (Invo allows one open position per coin). If the user closes in the app instead, Invo records it.
 
 ### Hyperliquid Info API (`api.hyperliquid.xyz/info`)
 

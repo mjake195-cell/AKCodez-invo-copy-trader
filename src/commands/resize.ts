@@ -6,13 +6,21 @@ import { LEDGER_FILE, loadLedger, saveLedger } from '../ledger.js';
 import { planResize, DEFAULT_MAX_INCREASE_RATIO } from '../resize-plan.js';
 
 /**
- * resize <coin> <ratio> [--update=<updateId>] [--max-increase-ratio=<n>] [--dry-run]
+ * resize <coin> <ratio> [--update=<updateId>] [--posted-at=<ISO time>] [--max-increase-ratio=<n>] [--max-add-age=<seconds>] [--dry-run]
  *
  * Copy a trader's increase or reduce: scale the position this agent opened in
  * <coin> by <ratio> (the signal's ratio = trader's position after / before).
  * An increase runs trade.ts --add; a reduce runs close.ts --size=…, so every
  * safety check in those commands still applies. --dry-run only prints the plan.
+ *
+ * --posted-at=<signal.postedAt>: when the trader made the update. An add older than
+ * --max-add-age seconds (default 120, or MAX_ADD_AGE_SECONDS in .env) is skipped, since
+ * the price has moved on; a reduce is copied at any age. Always pass it for an add.
+ *
+ * An add that is refused (e.g. not enough margin) is still marked as handled, so it is
+ * never bought late once margin frees up. A refused reduce is not marked, so it can be retried.
  */
+const DEFAULT_MAX_ADD_AGE_SECONDS = 120;
 const MIN_NOTIONAL_USD = 10;
 
 function fail(message: string): never {
@@ -32,11 +40,18 @@ async function main() {
   const maxArg = argv.find(a => a.startsWith('--max-increase-ratio='));
   const maxIncreaseRatio = Number(maxArg ? maxArg.split('=')[1] : (process.env.MAX_INCREASE_RATIO ?? DEFAULT_MAX_INCREASE_RATIO));
   if (!(maxIncreaseRatio > 1)) fail(`--max-increase-ratio must be a number above 1, got ${maxArg ?? process.env.MAX_INCREASE_RATIO}`);
-  const unknownFlag = argv.find(a => a.startsWith('--') && a !== '--dry-run' && !a.startsWith('--update=') && !a.startsWith('--max-increase-ratio='));
+  const postedArg = argv.find(a => a.startsWith('--posted-at='));
+  const postedAt = postedArg ? Date.parse(postedArg.slice('--posted-at='.length)) : null;
+  if (postedArg && Number.isNaN(postedAt)) fail(`--posted-at must be an ISO time, got ${postedArg}`);
+  const ageArg = argv.find(a => a.startsWith('--max-add-age='));
+  const maxAddAge = Number(ageArg ? ageArg.split('=')[1] : (process.env.MAX_ADD_AGE_SECONDS ?? DEFAULT_MAX_ADD_AGE_SECONDS));
+  if (!(maxAddAge > 0)) fail(`--max-add-age must be a number of seconds above 0, got ${ageArg ?? process.env.MAX_ADD_AGE_SECONDS}`);
+  const known = ['--update=', '--max-increase-ratio=', '--posted-at=', '--max-add-age='];
+  const unknownFlag = argv.find(a => a.startsWith('--') && a !== '--dry-run' && !known.some(k => a.startsWith(k)));
   if (unknownFlag) fail(`Unknown option ${unknownFlag}`);
   const [coin, ratioStr] = argv.filter(a => !a.startsWith('--'));
   if (!coin || !ratioStr) {
-    fail('Usage: resize <coin> <ratio> [--update=<updateId>] [--max-increase-ratio=<n>] [--dry-run]   (ratio = trader position after / before)');
+    fail('Usage: resize <coin> <ratio> [--update=<updateId>] [--posted-at=<ISO time>] [--max-increase-ratio=<n>] [--max-add-age=<seconds>] [--dry-run]   (ratio = trader position after / before)');
   }
   const ratio = Number(ratioStr);
 
@@ -57,12 +72,17 @@ async function main() {
   const price = parseFloat((await hl.getAllMids())[coin]);
   if (!price) fail(`No mid price for ${coin}`);
 
-  const plan = planResize({ ourSize: mine.size, ratio, szDecimals: asset.szDecimals, price, minNotionalUsd: MIN_NOTIONAL_USD, maxIncreaseRatio });
+  let plan = planResize({ ourSize: mine.size, ratio, szDecimals: asset.szDecimals, price, minNotionalUsd: MIN_NOTIONAL_USD, maxIncreaseRatio });
+  const ageSeconds = postedAt === null ? null : Math.round((Date.now() - postedAt) / 1000);
+  if (plan.action === 'add' && ageSeconds !== null && ageSeconds > maxAddAge) {
+    plan = { action: 'none', reason: `The trader's add is ${ageSeconds}s old, more than the ${maxAddAge}s limit for copying an add. Skipped; later adds and trims are still copied` };
+  }
   console.log(JSON.stringify({
     type: 'resize_plan',
     coin,
     side: mine.side,
     ratio,
+    ageSeconds,
     currentSize: mine.size,
     price,
     dryRun,
@@ -85,8 +105,9 @@ async function main() {
   const child = spawnSync('npx', ['tsx', ...childArgs], { stdio: 'inherit', env: process.env });
   process.exitCode = child.status ?? 1;
   // Record the update once an order went out (even a partial fill), so a retry
-  // can't add or reduce a second time. A plain refusal (nothing traded) isn't recorded.
-  if (child.status === 0 || tradedSomething(coin, mine.size)) markApplied(coin, updateId);
+  // can't add or reduce a second time. A refused add is recorded too, so it is never
+  // bought late; a refused reduce isn't, so it can be retried.
+  if (child.status === 0 || plan.action === 'add' || tradedSomething(coin, mine.size)) markApplied(coin, updateId);
 }
 
 /** Did the position size change (the child traded, even if it then reported a problem)? */
